@@ -333,6 +333,38 @@ describe('Responses over WebSocket', () => {
     expect(gateway.openClients()).toBe(0)
   })
 
+  it('frees the session when a consumer aborts without reading or cancelling', async () => {
+    const gateway = await server((_frame, socket, index) => {
+      if (index === 0) socket.send(JSON.stringify({ type: 'response.created', response: { id: 'resp_1' } }))
+      else send(socket, textTurn('resp_2', 'next'))
+    })
+    const http = vi.fn<typeof globalThis.fetch>()
+    const fetchImpl = pool().fetchFor({ sessionId: 's', http, settings, mode: 'auto' })
+    const controller = new AbortController()
+    const response = await fetchImpl(`${gateway.baseUrl}/responses`, {
+      method: 'POST', headers: { authorization: 'Bearer fixture-key' }, signal: controller.signal, body: JSON.stringify({ stream: true, model: 'm', input: [] }),
+    })
+    expect(response.headers.get('x-dsh-go-transport')).toBe('websocket')
+    controller.abort(new Error('gone'))
+    const next = await run(fetchImpl, gateway.baseUrl, [user('b')])
+    expect(next.text).toBe('next')
+    expect(http).not.toHaveBeenCalled()
+    expect(gateway.connections()).toBe(2)
+  })
+
+  it('does not accumulate session state for sessions that failed before the first frame', async () => {
+    const gateway = await server(() => {})
+    const p = pool()
+    const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'http')))
+    for (let i = 0; i < 5; i++) {
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(new Error('stop')), 30)
+      const fetchImpl = p.fetchFor({ sessionId: `s${i}`, http, settings, mode: 'auto' })
+      await fetchImpl(`${gateway.baseUrl}/responses`, { method: 'POST', signal: controller.signal, body: JSON.stringify({ stream: true, model: 'm', input: [] }) }).catch(() => {})
+    }
+    expect(p.size).toBe(0)
+  })
+
   it('goes straight to HTTP in http mode', async () => {
     const gateway = await server(() => {})
     const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'http')))

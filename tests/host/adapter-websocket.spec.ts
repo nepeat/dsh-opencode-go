@@ -4,6 +4,7 @@ import { configOf, requestOf, drain } from '../support/host.ts'
 import { closeMockGateways, mockGateway, textEvents } from '../support/gateway.ts'
 import { modelsDocument, modelEntry, protocolEntry } from '../support/data.ts'
 import type { GoWebSocketEvent } from '../../src/host/llm/responses-websocket.ts'
+import { websocketFailureCode } from '../../src/host/llm/adapter.ts'
 
 const listing = { status: 200, body: modelsDocument({ 'deepseek-v4.1-flash': modelEntry({ api: protocolEntry('chat-completions') }) }) }
 
@@ -113,5 +114,21 @@ describe('websocketModels through the adapter', () => {
       expect(gateway.websocketFrames).toHaveLength(0)
       expect(gateway.paths.at(-1)).toBe('/chat/completions')
     } finally { await adapter.dispose() }
+  })
+})
+
+describe('websocketFailureCode', () => {
+  it.each([
+    [{ code: 'rate_limit_exceeded', message: 'Rate limit reached' }, 'RATE_LIMIT'],
+    [{ type: 'MonthlyLimitError', message: 'monthly limit reached' }, 'QUOTA'],
+    [{ code: 'insufficient_quota', message: 'quota' }, 'QUOTA'],
+    [{ type: 'AuthError', message: 'bad key' }, 'INVALID_CREDENTIAL'],
+    [{ type: 'PermissionError', message: '403 forbidden by data policy' }, 'PERMISSION_DENIED'],
+    [{ code: 'context_length_exceeded', message: 'too long' }, 'CONTEXT_WINDOW_EXCEEDED'],
+    [{ message: 'Insufficient permissions for this region' }, undefined],
+    [{ code: 'invalid_request_error', message: 'insufficient remaining budget' }, undefined],
+    [{ message: 'rate limited, try later' }, undefined],
+  ])('classifies %j as %s by code/type only', (error, expected) => {
+    expect(websocketFailureCode(error)).toBe(expected)
   })
 })

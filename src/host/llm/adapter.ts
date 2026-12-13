@@ -44,7 +44,7 @@ import {
   type CompatibleImageRequestTarget,
   type PiImageRequestContext,
 } from './conversion.ts'
-import { GatewayDiagnostics, waitWithSignal, ProxyTransport } from '../transport.ts'
+import { GatewayDiagnostics, waitWithSignal, ProxyTransport, classifyGatewayError } from '../transport.ts'
 import {
   reasoningChoices,
   reasoningIntent,
@@ -124,11 +124,11 @@ export function matchesModelPattern(id: string, patterns: readonly string[] | un
  * cooldowns see rate limits, quota and credential errors as on HTTP.
  */
 export function websocketFailureCode(error: GoWebSocketStreamError): string | undefined {
-  const text = `${error.code ?? ''} ${error.message}`.toLowerCase()
-  if (/rate[_ ]?limit|too many requests|\b429\b/.test(text)) return 'RATE_LIMIT'
-  if (/quota|insufficient|billing|credit|usage limit/.test(text)) return 'QUOTA'
-  if (/invalid[_ ]api[_ ]key|unauthori[sz]ed|authentication|\b401\b|\b403\b/.test(text)) return 'INVALID_CREDENTIAL'
-  if (/context[_ ]length|context window|too many tokens|maximum context/.test(text)) return CONTEXT_WINDOW_EXCEEDED_CODE
+  // Codes and types only: free text is too loose to cool down an account on.
+  const code = classifyGatewayError(0, JSON.stringify({ error: { type: error.type, code: error.code } }), 'UNCLASSIFIED')
+  if (code !== 'UNCLASSIFIED') return code
+  const types = [error.type, error.code].filter((value): value is string => typeof value === 'string')
+  if (types.some(value => /^context[_-]?length[_-]?exceeded$/i.test(value))) return CONTEXT_WINDOW_EXCEEDED_CODE
   return undefined
 }
 

@@ -206,7 +206,7 @@ Fallback follows Duskriver/dsh-opencode-go#135:
 - a failure after the first event is the request's error and is never replayed. Rate-limit, quota and credential errors reported there feed account failover like their HTTP counterparts.
 - only transport failures count toward pausing; API errors (context too long, a 429) do not.
 
-A turn chains onto the previous response only when the request repeats that response's output items (matched by id) and nothing else changed; otherwise the full input is sent. Sockets are kept per session, credential and proxy, closed after 5 idle minutes, replaced after 45 minutes, and closed after any aborted or failed turn. Calls without a session id, and the Free channel, never use WebSocket. Fallbacks, pauses and mid-stream failures are logged.
+A turn chains onto the previous response only when the request repeats that response's output items (matched by id) and nothing else changed; otherwise the full input is sent. Sockets are kept per session, credential and proxy, closed after 5 idle minutes, replaced after 45 minutes, and closed after an aborted turn or a transport failure (a turn the server ends with an error keeps its socket). Calls without a session id, and the Free channel, never use WebSocket. Fallbacks, pauses and mid-stream failures are logged.
 
 ## ⚙️ Model Overrides & Advanced Settings
 
