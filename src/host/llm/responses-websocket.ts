@@ -84,7 +84,8 @@ interface SessionState {
 export type WebSocketFactory = (url: string, init: { headers: Record<string, string>; dispatcher?: Dispatcher }) => WebSocket
 
 class PreFirstFrameError extends Error {
-  constructor(message: string, readonly code?: string, options?: { cause?: unknown }) { super(message, options) }
+  readonly code: string | undefined
+  constructor(message: string, code?: string, options?: { cause?: unknown }) { super(message, options); this.code = code }
 }
 
 function isRecord(value: unknown): value is Json {
@@ -243,8 +244,10 @@ export class GoResponsesWebSocketPool {
   private readonly factory: WebSocketFactory
   private readonly now: () => number
   private disposed = false
+  private readonly options: GoWebSocketPoolOptions
 
-  constructor(private readonly options: GoWebSocketPoolOptions = {}) {
+  constructor(options: GoWebSocketPoolOptions = {}) {
+    this.options = options
     this.factory = options.factory ?? ((url, init) => new WebSocket(url, init as never))
     this.now = options.now ?? Date.now
   }
