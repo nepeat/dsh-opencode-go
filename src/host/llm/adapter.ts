@@ -54,7 +54,9 @@ import {
   type CatalogSnapshot,
   catalogGoModel,
   GoCatalogManager,
+  modelBaseURL,
 } from './catalog.ts'
+import { DEFAULT_WEBSOCKET_OPTIONS, GoResponsesWebSocketPool, type GoWebSocketEvent } from './responses-websocket.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   accountFallback,
@@ -107,6 +109,17 @@ export interface OpencodeGoRequestExecutorOptions {
   imageAccess?: OpencodeGoImageAccess
   onReplayDegrade?: (reason: string) => void
   onModelWarning?: (detail: { model: string; reason: string }) => void
+  onTransportEvent?: (event: GoWebSocketEvent) => void
+}
+
+/** True when `id` matches one of the * globs. */
+export function matchesModelPattern(id: string, patterns: readonly string[] | undefined): boolean {
+  return (patterns ?? []).some(pattern => new RegExp(`^${pattern.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i').test(id))
+}
+
+/** Raised by the WebSocket fallback of a model whose catalog protocol is not Responses. */
+class GoNativeProtocolFallback extends Error {
+  constructor() { super('OpenCode Go WebSocket unavailable; rerunning on the catalog protocol') }
 }
 
 export interface OpencodeGoRequestSnapshot {
@@ -183,6 +196,7 @@ function resolveReasoningLevel(
 export class OpencodeGoRequestExecutor {
   private readonly freeTransport: FreeBunTransport
   private readonly ownsFreeTransport: boolean
+  private readonly websockets: GoResponsesWebSocketPool
 
   constructor(
     private readonly options: OpencodeGoRequestExecutorOptions,
@@ -191,9 +205,11 @@ export class OpencodeGoRequestExecutor {
   ) {
     this.ownsFreeTransport = freeTransport === undefined
     this.freeTransport = freeTransport ?? new FreeBunTransport()
+    this.websockets = new GoResponsesWebSocketPool({ onEvent: event => observe(() => this.options.onTransportEvent?.(event)) })
   }
 
   async dispose(): Promise<void> {
+    this.websockets.dispose()
     if (this.ownsFreeTransport) await this.freeTransport.dispose()
   }
 
@@ -321,9 +337,35 @@ export class OpencodeGoRequestExecutor {
         }
       }
       const reasoningOptions = reasoningRequest(reasoningIntent(model, reasoning, reason => observe(() => this.options.onModelWarning?.({ model: model.id, reason }))))
-      const events = provider.streamSimple(model, transcript, {
+      // Responses over WebSocket: catalog-native Responses models, plus chat-completions
+      // models listed in websocketModels (run as Responses on the same gateway).
+      const transportMode = config.transport ?? 'auto'
+      const nativeResponses = model.api === 'openai-responses'
+      const forcedResponses = !nativeResponses && model.source !== 'free' && matchesModelPattern(model.id, config.websocketModels)
+      const useWebSocket = transportMode !== 'http' && model.source !== 'free' && (nativeResponses || forcedResponses)
+      let nativeFallback = false
+      const websocketFetch = !useWebSocket ? undefined : this.websockets.fetchFor({
+        sessionId,
+        mode: transportMode,
+        dispatcher: this.transport.dispatcherFor(config.proxyURL),
+        settings: {
+          ...DEFAULT_WEBSOCKET_OPTIONS,
+          firstFrameTimeoutMs: config.websocketFirstFrameTimeoutMs ?? DEFAULT_WEBSOCKET_OPTIONS.firstFrameTimeoutMs,
+          store: config.websocketStore ?? false,
+        },
+        http: nativeResponses ? observedFetch : async () => { nativeFallback = true; throw new GoNativeProtocolFallback() },
+        onSend: () => {
+          if (sent || !snapshot.beforeSend) return
+          try { snapshot.beforeSend() } catch (error) { sendRejection = { error }; throw error }
+          sent = true
+        },
+      })
+      const callModel: Model<Api> = forcedResponses && useWebSocket
+        ? { ...model, api: 'openai-responses', baseUrl: modelBaseURL('openai-responses', config.baseURL), compat: undefined } as Model<Api>
+        : model
+      const streamWith = (target: Model<Api>, fetchImpl: typeof globalThis.fetch) => provider.streamSimple(target, transcript, {
         apiKey,
-        fetch: observedFetch,
+        fetch: fetchImpl,
         ...reasoningOptions,
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...maxTokens === undefined ? {} : { maxTokens },
@@ -339,11 +381,22 @@ export class OpencodeGoRequestExecutor {
         },
         maxRetries: 0,
       })
-      const iterator = toStreamChunks(events, model.contextWindow, options.signal, model.id, options.provider, maxTokens, usageContext)[Symbol.asyncIterator]()
+      const chunksFrom = (events: ReturnType<typeof streamWith>) =>
+        toStreamChunks(events, model.contextWindow, options.signal, model.id, options.provider, maxTokens, usageContext)[Symbol.asyncIterator]()
+      let iterator = chunksFrom(websocketFetch ? streamWith(callModel, websocketFetch) : streamWith(model, observedFetch))
       let exhausted = false
+      let produced = false
       try {
         while (true) {
-          const result = await waitWithSignal(() => watchdog.next(iterator), watchdog.signal)
+          let result = await waitWithSignal(() => watchdog.next(iterator), watchdog.signal)
+          if (nativeFallback && !produced) {
+            // Nothing reached the caller: rerun on the model's own protocol over HTTP.
+            nativeFallback = false
+            void Promise.resolve(iterator.return?.(undefined)).catch(() => {})
+            iterator = chunksFrom(streamWith(model, observedFetch))
+            result = await waitWithSignal(() => watchdog.next(iterator), watchdog.signal)
+          }
+          if (!result.done) produced = true
           if (sendRejection) throw sendRejection.error
           if (timeoutOf(watchdog.signal, 'LLM_REQUEST_TIMEOUT')) throw new LlmError('opencode-go whole request timeout', 'TIMEOUT')
           if (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined) {

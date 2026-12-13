@@ -1,5 +1,6 @@
 import { fixtureModels, modelEntry, modelsDocument } from './data.ts'
 import { createServer } from 'node:http'
+import { WebSocketServer } from 'ws'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 
 export interface MockGateway {
@@ -10,6 +11,8 @@ export interface MockGateway {
   modelListings: number
   setModelListing: (status: number, body: unknown) => void
   pushCompletions: (script: CompletionsScript) => void
+  /** Frames received over WebSocket (when the gateway was given a websocket handler). */
+  websocketFrames: Array<Record<string, unknown>>
   close: () => Promise<void>
 }
 
@@ -25,8 +28,11 @@ export interface CompletionsScript {
 }
 
 const servers: Server[] = []
+const websocketServers: WebSocketServer[] = []
 
 export async function closeMockGateways(): Promise<void> {
+  // Upgraded sockets are invisible to closeAllConnections; drop them first.
+  for (const wss of websocketServers.splice(0)) { for (const client of wss.clients) client.terminate(); wss.close() }
   await Promise.all(servers.splice(0).map(server => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) })))
 }
 
@@ -48,7 +54,10 @@ export async function mockGateway(modelListing: {
   body: unknown
   responseBodyTransform?: (body: Buffer, request: IncomingMessage) => Buffer
   responseHeaders?: Record<string, string>
+  /** Serve Responses over WebSocket: called per response.create frame with a sender for server events. */
+  websocket?: (frame: Record<string, unknown>, send: (event: unknown) => void) => void
 }): Promise<MockGateway> {
+  const websocketFrames: Array<Record<string, unknown>> = []
   const paths: string[] = []
   const headers: IncomingMessage['headers'][] = []
   const bodies: unknown[] = []
@@ -110,6 +119,26 @@ export async function mockGateway(modelListing: {
       writeNext()
     })
   })
+  // An HTTP-only gateway: refuse WebSocket upgrades without touching the scripts,
+  // so the adapter's WebSocket attempt falls back to HTTP.
+  const wss = modelListing.websocket ? new WebSocketServer({ noServer: true }) : undefined
+  server.on('upgrade', (request: IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
+    if (!wss || !modelListing.websocket) {
+      socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+      return
+    }
+    const handler = modelListing.websocket
+    paths.push(`ws:${request.url ?? ''}`)
+    headers.push(request.headers)
+    wss.handleUpgrade(request, socket, head, client => {
+      client.on('message', data => {
+        const frame = JSON.parse(String(data)) as Record<string, unknown>
+        websocketFrames.push(frame)
+        handler(frame, event => client.send(JSON.stringify(event)))
+      })
+    })
+  })
+  if (wss) websocketServers.push(wss)
   servers.push(server)
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
@@ -119,6 +148,7 @@ export async function mockGateway(modelListing: {
     paths,
     headers,
     bodies,
+    websocketFrames,
     get modelListings() { return modelListings },
     setModelListing: (status, bodyListing) => {
       listing = { status, body: bodyListing }

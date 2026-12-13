@@ -179,6 +179,32 @@ When enabled:
 
 ---
 
+## 🔌 Responses over WebSocket (opt-in per model)
+
+OpenCode Go serves the Responses API over a WebSocket as well as HTTP (the channel the official OpenCode client uses). On a socket, a turn that extends the previous one sends only the new items, chained with `previous_response_id`, instead of the whole history (a measured delta turn: about 321 B vs 13.6 KB).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `transport` | `auto` | `auto`: WebSocket first, HTTP fallback, pause WebSocket for a session after repeated failures. `websocket`: the same without pausing. `http`: never WebSocket. |
+| `websocketModels` | `[]` | Chat-completions models (`*` wildcard) to run as Responses over WebSocket, e.g. `["deepseek-v4.1-flash*"]`. Catalog-native Responses models always try WebSocket unless `transport: http`. |
+| `websocketFirstFrameTimeoutMs` | `15000` | Open + first server frame budget before the turn falls back. |
+| `websocketStore` | `false` | Send `store: true` on WebSocket turns. |
+
+```yaml
+- id: opencode-go
+  config:
+    websocketModels: ['deepseek-*']
+```
+
+Fallback follows Duskriver/dsh-opencode-go#135:
+
+- a refused handshake, a dead socket, a first-frame timeout or an error frame before the first event sends the turn over HTTP. Nothing reached the caller, so nothing runs twice. For a model listed in `websocketModels`, "HTTP" means its own catalog protocol (chat completions), not Responses.
+- `websocket_connection_limit_reached` sends that turn over HTTP without opening another socket.
+- `previous_response_not_found` resends the full input once on the same socket.
+- a failure after the first event is the request's error and is never replayed.
+
+Sockets are pooled per session, replaced after 45 minutes, and go through `proxyURL` like HTTP. The Free channel never uses WebSocket.
+
 ## ⚙️ Model Overrides & Advanced Settings
 
 ### Model Catalog & Capacity Overrides

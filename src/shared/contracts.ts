@@ -335,6 +335,14 @@ export interface OpencodeGoConfig {
   requestImagePixelBudget: number
   requestImageMaxBytes: number
   modelLimits: OpencodeGoModelLimits
+  /** auto: WebSocket first, then HTTP; websocket: same, never paused; http: never WebSocket. */
+  transport?: 'auto' | 'websocket' | 'http'
+  /** Chat-completions models (glob, * wildcard) to run as Responses over WebSocket. */
+  websocketModels?: string[]
+  /** Open + first-frame budget for a WebSocket turn before it falls back. */
+  websocketFirstFrameTimeoutMs?: number
+  /** Send store=true on WebSocket turns. */
+  websocketStore?: boolean
 }
 
 export type OpencodeGoSettings = Partial<OpencodeGoConfig>

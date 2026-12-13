@@ -38,15 +38,22 @@ export class ProxyTransport {
     if (!address) { this.retire(); return undefined }
     return (input, init) => {
       if (this.disposed) return Promise.reject(new Error('OpenCode Go proxy transport is disposed'))
-      if (this.current?.address !== address) {
-        const url = new URL(address)
-        const dispatcher = url.protocol === 'socks5:' ? new Socks5ProxyAgent(url, { connect: socksProxyConnector }) : new ProxyAgent(address)
-        this.retire()
-        this.current = { address, dispatcher }
-      }
-      const options: RequestInit & { dispatcher: Dispatcher } = { ...init, dispatcher: this.current.dispatcher }
+      const options: RequestInit & { dispatcher: Dispatcher } = { ...init, dispatcher: this.dispatcherFor(address)! }
       return globalThis.fetch(input, options)
     }
+  }
+
+  /** The proxy dispatcher for `raw` (shared with forProxy), or undefined for a direct connection. */
+  dispatcherFor(raw?: string): Dispatcher | undefined {
+    const address = assertProxyURL(raw)
+    if (!address) return undefined
+    if (this.current?.address !== address) {
+      const url = new URL(address)
+      const dispatcher = url.protocol === 'socks5:' ? new Socks5ProxyAgent(url, { connect: socksProxyConnector }) : new ProxyAgent(address)
+      this.retire()
+      this.current = { address, dispatcher }
+    }
+    return this.current.dispatcher
   }
 
   private retire(): void {

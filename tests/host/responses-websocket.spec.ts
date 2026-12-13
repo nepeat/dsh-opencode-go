@@ -1,0 +1,214 @@
+import { once } from 'node:events'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { WebSocketServer, type WebSocket as ServerSocket } from 'ws'
+import { stream as responsesStream } from 'opencode-go-pi-ai/api/openai-responses'
+import {
+  continuationDelta,
+  DEFAULT_WEBSOCKET_OPTIONS,
+  GoResponsesWebSocketPool,
+  OPENAI_BETA_RESPONSES_WEBSOCKETS,
+  type GoWebSocketEvent,
+} from '../../src/host/llm/responses-websocket.ts'
+
+type Frame = Record<string, any>
+type Handler = (frame: Frame, socket: ServerSocket, index: number) => void
+
+const cleanups: Array<() => unknown> = []
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
+
+function textTurn(id: string, text: string): Frame[] {
+  const item = { type: 'message', id: `msg_${id}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] }
+  return [
+    { type: 'response.created', response: { id } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: text },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id, status: 'completed', output: [item], usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+  ]
+}
+
+async function server(handler: Handler, options: { refuse?: boolean } = {}) {
+  const frames: Frame[] = []
+  const handshakes: Array<Record<string, string | string[] | undefined>> = []
+  let connections = 0
+  const wss = new WebSocketServer({
+    host: '127.0.0.1', port: 0,
+    verifyClient: (info, done) => { handshakes.push(info.req.headers); options.refuse ? done(false, 401) : done(true) },
+  })
+  await once(wss, 'listening')
+  wss.on('connection', socket => {
+    connections++
+    socket.on('message', data => {
+      const frame = JSON.parse(String(data)) as Frame
+      frames.push(frame)
+      handler(frame, socket, frames.length - 1)
+    })
+  })
+  cleanups.push(() => new Promise<void>(resolve => { for (const client of wss.clients) client.terminate(); wss.close(() => resolve()) }))
+  const { port } = wss.address() as { port: number }
+  return { baseUrl: `http://127.0.0.1:${port}/v1`, frames, handshakes, connections: () => connections }
+}
+
+function send(socket: ServerSocket, events: Frame[]): void {
+  for (const event of events) socket.send(JSON.stringify(event))
+}
+
+function sseResponse(events: Frame[]): Response {
+  const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+function model(baseUrl: string) {
+  return {
+    id: 'deepseek-v4.1-flash', name: 'flash', api: 'openai-responses', provider: 'opencode-go', baseUrl,
+    reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 100_000, maxTokens: 4096,
+  } as any
+}
+
+const user = (text: string) => ({ role: 'user' as const, content: text, timestamp: 1 })
+
+async function run(fetchImpl: typeof globalThis.fetch, baseUrl: string, messages: any[]) {
+  const events = responsesStream(model(baseUrl), { messages } as any, {
+    apiKey: 'fixture-key', fetch: fetchImpl, sessionId: 'session-1', headers: { 'x-opencode-session': 'session-1' }, cacheRetention: 'none',
+  } as any)
+  let text = ''
+  for await (const event of events as AsyncIterable<any>) {
+    if (event.type === 'text_delta') text += event.delta
+    if (event.type === 'done') return { text, message: event.message, error: undefined as string | undefined }
+    if (event.type === 'error') return { text, message: event.error, error: event.error.errorMessage as string }
+  }
+  throw new Error('stream ended without done/error')
+}
+
+function pool(events: GoWebSocketEvent[] = []) {
+  const value = new GoResponsesWebSocketPool({ onEvent: event => events.push(event) })
+  cleanups.push(() => value.dispose())
+  return value
+}
+
+const settings = { ...DEFAULT_WEBSOCKET_OPTIONS, firstFrameTimeoutMs: 2_000 }
+
+describe('Responses over WebSocket', () => {
+  it('streams a turn over the socket with the beta header and no HTTP', async () => {
+    const gateway = await server((_frame, socket) => send(socket, textTurn('resp_1', 'hello')))
+    const http = vi.fn<typeof globalThis.fetch>()
+    const fetchImpl = pool().fetchFor({ sessionId: 's', http, settings, mode: 'auto' })
+    const result = await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    expect(result.error).toBeUndefined()
+    expect(result.text).toBe('hello')
+    expect(result.message.stopReason).toBe('stop')
+    expect(http).not.toHaveBeenCalled()
+    expect(gateway.frames[0]).toMatchObject({ type: 'response.create', model: 'deepseek-v4.1-flash', store: false })
+    expect(gateway.frames[0]).not.toHaveProperty('stream')
+    expect(gateway.handshakes[0]?.['openai-beta']).toBe(OPENAI_BETA_RESPONSES_WEBSOCKETS)
+    expect(gateway.handshakes[0]?.['x-opencode-session']).toBe('session-1')
+    expect(gateway.handshakes[0]?.authorization).toBe('Bearer fixture-key')
+  })
+
+  it('chains the next turn with previous_response_id and sends only the new items', async () => {
+    const gateway = await server((_frame, socket, index) => send(socket, textTurn(`resp_${index + 1}`, `turn ${index + 1}`)))
+    const events: GoWebSocketEvent[] = []
+    const fetchImpl = pool(events).fetchFor({ sessionId: 's', http: vi.fn(), settings, mode: 'auto' })
+    const first = await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    const second = await run(fetchImpl, gateway.baseUrl, [user('hi'), first.message, user('again')])
+    expect(second.text).toBe('turn 2')
+    expect(gateway.connections()).toBe(1)
+    expect(gateway.frames[1]?.previous_response_id).toBe('resp_1')
+    expect(gateway.frames[1]?.input).toHaveLength(1)
+    expect(JSON.stringify(gateway.frames[1]?.input)).toContain('again')
+    expect(events.map(event => event.kind)).toEqual(['open', 'full', 'reuse', 'delta'])
+  })
+
+  it('resends the full input once when the server lost the previous response', async () => {
+    const gateway = await server((frame, socket, index) => {
+      if (frame.previous_response_id) socket.send(JSON.stringify({ type: 'error', error: { code: 'previous_response_not_found', message: 'gone' } }))
+      else send(socket, textTurn(`resp_${index + 1}`, 'ok'))
+    })
+    const fetchImpl = pool().fetchFor({ sessionId: 's', http: vi.fn(), settings, mode: 'auto' })
+    const first = await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    const second = await run(fetchImpl, gateway.baseUrl, [user('hi'), first.message, user('again')])
+    expect(second.error).toBeUndefined()
+    expect(gateway.frames).toHaveLength(3)
+    expect(gateway.frames[2]).not.toHaveProperty('previous_response_id')
+    expect(gateway.frames[2]?.input.length).toBeGreaterThan(1)
+  })
+
+  it('falls back to HTTP when the handshake is refused', async () => {
+    const gateway = await server(() => {}, { refuse: true })
+    const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'via http')))
+    const fetchImpl = pool().fetchFor({ sessionId: 's', http, settings, mode: 'auto' })
+    const result = await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    expect(result.text).toBe('via http')
+    expect(http).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(http.mock.calls[0]?.[1]?.body))).toMatchObject({ stream: true })
+  })
+
+  it('falls back to HTTP for this turn on websocket_connection_limit_reached', async () => {
+    const gateway = await server((_frame, socket) => socket.send(JSON.stringify({
+      type: 'error', error: { code: 'websocket_connection_limit_reached', message: 'too many', param: 'first_frame_timeout' } })))
+    const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'via http')))
+    const result = await run(pool().fetchFor({ sessionId: 's', http, settings, mode: 'auto' }), gateway.baseUrl, [user('hi')])
+    expect(result.text).toBe('via http')
+    expect(http).toHaveBeenCalledTimes(1)
+    expect(gateway.connections()).toBe(1)
+  })
+
+  it('falls back to HTTP when no frame arrives in time', async () => {
+    const gateway = await server(() => {})
+    const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'late')))
+    const fetchImpl = pool().fetchFor({ sessionId: 's', http, settings: { ...settings, firstFrameTimeoutMs: 200 }, mode: 'auto' })
+    const result = await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    expect(result.text).toBe('late')
+    expect(http).toHaveBeenCalledTimes(1)
+  })
+
+  it('never replays a turn that failed after its first frame', async () => {
+    const gateway = await server((_frame, socket) => {
+      send(socket, textTurn('resp_1', 'partial').slice(0, 3))
+      setTimeout(() => socket.terminate(), 20)
+    })
+    const http = vi.fn<typeof globalThis.fetch>()
+    const result = await run(pool().fetchFor({ sessionId: 's', http, settings, mode: 'auto' }), gateway.baseUrl, [user('hi')])
+    expect(result.error).toBeDefined()
+    expect(result.text).toBe('partial')
+    expect(http).not.toHaveBeenCalled()
+    expect(gateway.frames).toHaveLength(1)
+  })
+
+  it('pauses WebSocket for the session after repeated pre-first-frame failures in auto mode', async () => {
+    const gateway = await server(() => {}, { refuse: true })
+    const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'http')))
+    const events: GoWebSocketEvent[] = []
+    const fetchImpl = pool(events).fetchFor({ sessionId: 's', http, settings, mode: 'auto' })
+    for (let i = 0; i < 3; i++) await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    // undici resends a refused upgrade with the same key; count distinct attempts.
+    expect(new Set(gateway.handshakes.map(headers => headers['sec-websocket-key'])).size).toBe(2)
+    expect(http).toHaveBeenCalledTimes(3)
+    expect(events.some(event => event.kind === 'paused')).toBe(true)
+  })
+
+  it('goes straight to HTTP in http mode', async () => {
+    const gateway = await server(() => {})
+    const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'http')))
+    await run(pool().fetchFor({ sessionId: 's', http, settings, mode: 'http' }), gateway.baseUrl, [user('hi')])
+    expect(gateway.handshakes).toHaveLength(0)
+    expect(http).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('continuationDelta', () => {
+  const previous = { body: { model: 'm', tools: [], input: [{ role: 'user', content: 'a' }] }, responseId: 'r1' }
+  it('drops the replayed assistant output and keeps the new items', () => {
+    expect(continuationDelta({ model: 'm', tools: [], input: [
+      { role: 'user', content: 'a' }, { type: 'reasoning', id: 'rs' }, { type: 'message', role: 'assistant', content: [] },
+      { type: 'function_call', call_id: 'c' }, { type: 'function_call_output', call_id: 'c', output: 'x' },
+    ] }, previous)).toEqual([{ type: 'function_call_output', call_id: 'c', output: 'x' }])
+  })
+  it('refuses a request whose other fields changed', () => {
+    expect(continuationDelta({ model: 'm', tools: [{ name: 't' }], input: [{ role: 'user', content: 'a' }, { role: 'user', content: 'b' }] }, previous)).toBeUndefined()
+  })
+  it('refuses a request whose prefix diverged', () => {
+    expect(continuationDelta({ model: 'm', tools: [], input: [{ role: 'user', content: 'z' }, { role: 'user', content: 'b' }] }, previous)).toBeUndefined()
+  })
+})

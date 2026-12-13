@@ -78,6 +78,12 @@ const fields = {
   maxRequestImageBytes: z.number().step(1).min(1).default(DEFAULT_MAX_REQUEST_IMAGE_BYTES),
   requestImagePixelBudget: z.number().step(1).min(1).default(DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET),
   requestImageMaxBytes: z.number().step(1).min(1).default(DEFAULT_REQUEST_IMAGE_MAX_BYTES),
+  transport: z.union([z.const('auto'), z.const('websocket'), z.const('http')]).default('auto')
+    .description({ zh: '传输方式：auto 先 WebSocket 后 HTTP', en: 'Transport: auto tries WebSocket first, then HTTP' } as never),
+  websocketModels: z.array(z.string().required()).default([])
+    .description({ zh: '经 Responses WebSocket 运行的 chat-completions 模型（* 通配）', en: 'Chat-completions models (* wildcard) to run as Responses over WebSocket' } as never),
+  websocketFirstFrameTimeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(15_000),
+  websocketStore: z.boolean().default(false),
   modelLimits: z.dict(z.union([z.const(null), z.object({
     contextWindow: z.union([z.const(null), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]),
     maxTokens: z.union([z.const(null), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]),
