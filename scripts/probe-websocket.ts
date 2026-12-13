@@ -3,6 +3,7 @@
 // Two chained turns through pi-ai's openai-responses adapter and the plugin's
 // WebSocket pool; prints the transport events and both answers.
 import { stream } from 'opencode-go-pi-ai/api/openai-responses'
+import { normalizeContext } from 'opencode-go-pi-ai'
 import { DEFAULT_WEBSOCKET_OPTIONS, GoResponsesWebSocketPool } from '../src/host/llm/responses-websocket.ts'
 
 const apiKey = process.env.OPENCODE_API_KEY
@@ -22,7 +23,7 @@ const model = { id: modelId, name: modelId, api: 'openai-responses', provider: '
 
 async function turn(messages: any[]) {
   const started = Date.now()
-  const events = stream(model, { messages } as any, { apiKey, fetch: fetchImpl, sessionId, headers: { 'x-opencode-session': sessionId } } as any)
+  const events = stream(model, normalizeContext({ messages } as any), { apiKey, fetch: fetchImpl, sessionId, headers: { 'x-opencode-session': sessionId } } as any)
   for await (const event of events as AsyncIterable<any>) {
     if (event.type === 'done') return { message: event.message, ms: Date.now() - started }
     if (event.type === 'error') throw new Error(event.error.errorMessage)
