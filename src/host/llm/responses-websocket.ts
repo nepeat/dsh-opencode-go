@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { WebSocket, type Dispatcher } from 'undici'
 
 /**
@@ -5,26 +6,30 @@ import { WebSocket, type Dispatcher } from 'undici'
  * adapter as a fetch implementation.
  *
  * pi-ai POSTs `{baseUrl}/responses` with `stream: true`. The shim sends that body
- * as a `response.create` frame on a pooled per-session socket and answers with a
- * synthetic SSE Response built from the server's frames, so pi-ai's own Responses
- * parser handles everything downstream. When the previous turn on the same socket
- * completed and the new input extends it, only the new items go out, chained with
- * `previous_response_id`.
+ * as a `response.create` frame on a pooled socket (one per session, credential and
+ * proxy) and answers with a synthetic SSE Response built from the server's frames,
+ * so pi-ai's own Responses parser handles everything downstream. When the previous
+ * turn on the same socket completed and the new input extends it with exactly that
+ * turn's output, only the new items go out, chained with `previous_response_id`.
  *
  * Fallback (the plan in Duskriver/dsh-opencode-go#135):
- *  - handshake failure, a socket that dies, or an error frame before the first
- *    event: the request goes to the real HTTP fetch. Nothing reached the caller,
- *    so nothing runs twice.
+ *  - handshake failure, a socket that dies, a first-frame timeout or an error frame
+ *    before the first event: the request goes to the real HTTP fetch. Nothing
+ *    reached the caller, so nothing runs twice.
  *  - `websocket_connection_limit_reached`: HTTP for this turn, no second socket.
  *  - `previous_response_not_found` before the first event: resend the full input
  *    once on the same socket.
  *  - a failure after the first event is the caller's error; it is never replayed.
- * Repeated pre-first-event failures pause WebSocket for the session for a while.
+ *  - a rejection from `onSend` (the caller refusing to send) is rethrown as is.
+ * Repeated transport failures before the first frame pause WebSocket for the
+ * session for a while (auto mode). Any socket that saw a failure, an abort or an
+ * unfinished response is closed rather than reused.
  */
 
 export const OPENAI_BETA_RESPONSES_WEBSOCKETS = 'responses_websockets=2026-02-06'
 const CONNECTION_LIMIT_CODE = 'websocket_connection_limit_reached'
 const PREVIOUS_NOT_FOUND_CODE = 'previous_response_not_found'
+const ERROR_FRAME_CODE = 'error_frame'
 const TERMINAL_EVENTS = new Set(['response.completed', 'response.failed', 'response.incomplete', 'error'])
 /** Items the server already holds after a response; resending them with previous_response_id would duplicate them. */
 const OUTPUT_ITEM_TYPES = new Set(['reasoning', 'function_call', 'custom_tool_call', 'web_search_call', 'compaction'])
@@ -32,11 +37,13 @@ const OUTPUT_ITEM_TYPES = new Set(['reasoning', 'function_call', 'custom_tool_ca
 export type GoTransportMode = 'auto' | 'websocket' | 'http'
 
 export interface GoWebSocketOptions {
-  /** Open + first server frame budget; past it the turn goes over HTTP. */
+  /** Budget for open + first server frame of a turn; past it the turn goes over HTTP. */
   firstFrameTimeoutMs: number
-  /** Sockets older than this are replaced before the next turn (OpenCode rotates at about an hour). */
+  /** Sockets older than this are replaced before the next turn. */
   maxSocketAgeMs: number
-  /** Failures before the first frame that pause WebSocket for the session. */
+  /** Idle sockets (and their continuation) are closed after this long. */
+  idleTimeoutMs: number
+  /** Transport failures before the first frame that pause WebSocket for the session. */
   failureThreshold: number
   /** How long a paused session stays on HTTP. */
   pauseMs: number
@@ -47,36 +54,48 @@ export interface GoWebSocketOptions {
 export const DEFAULT_WEBSOCKET_OPTIONS: Readonly<GoWebSocketOptions> = {
   firstFrameTimeoutMs: 15_000,
   maxSocketAgeMs: 45 * 60_000,
+  idleTimeoutMs: 5 * 60_000,
   failureThreshold: 2,
   pauseMs: 5 * 60_000,
   store: false,
 }
 
 export interface GoWebSocketEvent {
-  kind: 'open' | 'reuse' | 'delta' | 'full' | 'fallback' | 'retry-full' | 'paused' | 'mid-stream-error'
+  kind: 'open' | 'reuse' | 'delta' | 'full' | 'fallback' | 'retry-full' | 'paused' | 'mid-stream-error' | 'idle-close'
   sessionId: string
   detail?: string
   inputItems?: number
 }
 
+/** An error the server reported inside a turn that had already started streaming. */
+export interface GoWebSocketStreamError {
+  code?: string
+  message: string
+}
+
 type Json = Record<string, unknown>
 
-interface Continuation {
+export interface Continuation {
   /** The full request body (input included) of the completed turn. */
   body: Json
   responseId: string
+  /** Ids of the completed response's output items, as the caller replays them. */
+  outputIds: string[]
 }
 
 interface SocketEntry {
   socket: WebSocket
   openedAt: number
-  busy: boolean
+  url: string
   continuation?: Continuation
-  key: string
+  idleTimer?: ReturnType<typeof setTimeout>
 }
 
 interface SessionState {
+  sessionId: string
   entry?: SocketEntry
+  /** Set synchronously when a turn claims the session, cleared when it settles. */
+  busy: boolean
   failures: number
   pausedUntil: number
 }
@@ -86,6 +105,12 @@ export type WebSocketFactory = (url: string, init: { headers: Record<string, str
 class PreFirstFrameError extends Error {
   readonly code: string | undefined
   constructor(message: string, code?: string, options?: { cause?: unknown }) { super(message, options); this.code = code }
+}
+
+/** Wraps a rejection from the caller's onSend so it is rethrown untouched. */
+class SendRejected {
+  readonly error: unknown
+  constructor(error: unknown) { this.error = error }
 }
 
 function isRecord(value: unknown): value is Json {
@@ -101,7 +126,18 @@ function withoutInput(body: Json): Json {
   return rest
 }
 
-/** New items to send after `continuation`, or undefined when the request does not extend it. */
+function isOutputItem(item: unknown): boolean {
+  if (!isRecord(item)) return false
+  if (typeof item.type === 'string' && OUTPUT_ITEM_TYPES.has(item.type)) return true
+  return item.role === 'assistant' && (item.type === undefined || item.type === 'message')
+}
+
+/**
+ * New items to send after `continuation`, or undefined when the request does not
+ * extend it: other fields changed, the old input is not a prefix, or the replayed
+ * output between the old input and the new items is not exactly the completed
+ * response's output (matched by item id).
+ */
 export function continuationDelta(body: Json, continuation: Continuation): unknown[] | undefined {
   if (stableJson(withoutInput(body)) !== stableJson(withoutInput(continuation.body))) return undefined
   const current = Array.isArray(body.input) ? body.input : undefined
@@ -111,16 +147,17 @@ export function continuationDelta(body: Json, continuation: Continuation): unkno
     if (stableJson(current[i]) !== stableJson(previous[i])) return undefined
   }
   let start = previous.length
-  // The caller replays the previous response's output before the new items.
-  while (start < current.length && isOutputItem(current[start])) start++
+  const replayed: string[] = []
+  while (start < current.length && isOutputItem(current[start])) {
+    const item = current[start] as Json
+    if (typeof item.id !== 'string') return undefined
+    replayed.push(item.id)
+    start++
+  }
+  const expected = [...continuation.outputIds].sort()
+  if (stableJson([...replayed].sort()) !== stableJson(expected)) return undefined
   const delta = current.slice(start)
   return delta.length === 0 ? undefined : delta
-}
-
-function isOutputItem(item: unknown): boolean {
-  if (!isRecord(item)) return false
-  if (typeof item.type === 'string' && OUTPUT_ITEM_TYPES.has(item.type)) return true
-  return item.role === 'assistant' && (item.type === undefined || item.type === 'message')
 }
 
 export function websocketURL(httpURL: string): string {
@@ -141,33 +178,51 @@ function headerRecord(init: RequestInit | undefined): Record<string, string> {
   return headers
 }
 
-function eventError(event: Json): { code?: string; message: string } {
+export function eventError(event: Json): GoWebSocketStreamError {
   const nested = isRecord(event.error) ? event.error : isRecord(event.response) && isRecord(event.response.error) ? event.response.error : undefined
   const code = typeof event.code === 'string' ? event.code : typeof nested?.code === 'string' ? nested.code : undefined
   const message = typeof event.message === 'string' ? event.message : typeof nested?.message === 'string' ? nested.message : 'OpenCode Go WebSocket error'
   return { code, message }
 }
 
+function remaining(deadline: number): number {
+  return Math.max(1, deadline - Date.now())
+}
+
+function closeQuietly(socket: WebSocket): void {
+  try { socket.close() } catch {}
+}
+
 /** One frame queue per turn over a socket, closed by a terminal event, socket close or abort. */
 class FrameQueue {
-  private readonly frames: Array<{ raw: string; event: Json }> = []
+  private readonly frames: Array<{ event: Json }> = []
   private waiter: (() => void) | undefined
-  private failure: Error | undefined
+  private failure: unknown
+  private failed = false
   private done = false
   private readonly detach: () => void
 
   constructor(socket: WebSocket, signal: AbortSignal | undefined | null) {
     const onMessage = (message: { data: unknown }): void => {
-      const raw = typeof message.data === 'string' ? message.data : Buffer.from(message.data as ArrayBuffer).toString('utf8')
       let event: unknown
-      try { event = JSON.parse(raw) } catch { return this.fail(new Error('OpenCode Go WebSocket sent a non-JSON frame')) }
+      try {
+        const raw = typeof message.data === 'string' ? message.data
+          : message.data instanceof ArrayBuffer ? Buffer.from(message.data).toString('utf8')
+            : ArrayBuffer.isView(message.data) ? Buffer.from(message.data.buffer, message.data.byteOffset, message.data.byteLength).toString('utf8')
+              : undefined
+        if (raw === undefined) throw new Error('unsupported frame payload')
+        event = JSON.parse(raw)
+      } catch {
+        this.fail(new Error('OpenCode Go WebSocket sent an unreadable frame'))
+        return
+      }
       if (!isRecord(event) || typeof event.type !== 'string') return
-      this.frames.push({ raw, event })
+      this.frames.push({ event })
       this.wake()
     }
     const onClose = (): void => this.fail(new Error('OpenCode Go WebSocket closed'))
     const onError = (): void => this.fail(new Error('OpenCode Go WebSocket error'))
-    const onAbort = (): void => this.fail(signal?.reason instanceof Error ? signal.reason : new Error('aborted'))
+    const onAbort = (): void => this.fail(signal?.reason ?? new Error('aborted'))
     socket.addEventListener('message', onMessage as never)
     socket.addEventListener('close', onClose)
     socket.addEventListener('error', onError)
@@ -182,27 +237,33 @@ class FrameQueue {
 
   private wake(): void { const waiter = this.waiter; this.waiter = undefined; waiter?.() }
 
-  fail(error: Error): void {
-    if (this.done) return
-    this.failure ??= error
+  fail(error: unknown): void {
+    if (this.done || this.failed) return
+    this.failed = true
+    this.failure = error
     this.wake()
   }
 
-  finish(): void { this.done = true; this.detach(); this.wake() }
+  finish(): void {
+    if (this.done) return
+    this.done = true
+    this.detach()
+    this.wake()
+  }
 
-  async next(timeoutMs?: number): Promise<{ raw: string; event: Json }> {
+  async next(timeoutMs?: number): Promise<{ event: Json }> {
     while (true) {
       const frame = this.frames.shift()
       if (frame) return frame
-      if (this.failure) throw this.failure
+      if (this.failed) throw this.failure
       if (this.done) throw new Error('OpenCode Go WebSocket turn already finished')
       await new Promise<void>((resolve, reject) => {
-        this.waiter = resolve
-        if (timeoutMs !== undefined) {
-          const timer = setTimeout(() => { this.waiter = undefined; reject(new PreFirstFrameError('OpenCode Go WebSocket first frame timeout', 'first_frame_timeout')) }, timeoutMs)
-          const done = this.waiter
-          this.waiter = () => { clearTimeout(timer); done() }
-        }
+        if (timeoutMs === undefined) { this.waiter = resolve; return }
+        const timer = setTimeout(() => {
+          this.waiter = undefined
+          reject(new PreFirstFrameError('OpenCode Go WebSocket first frame timeout', 'first_frame_timeout'))
+        }, timeoutMs)
+        this.waiter = () => { clearTimeout(timer); resolve() }
       })
     }
   }
@@ -212,7 +273,10 @@ function openSocket(factory: WebSocketFactory, url: string, headers: Record<stri
   dispatcher: Dispatcher | undefined, timeoutMs: number, signal: AbortSignal | undefined | null): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
     let socket: WebSocket
-    try { socket = factory(url, { headers, ...dispatcher ? { dispatcher } : {} }) } catch (error) {
+    try {
+      socket = factory(url, { headers, ...dispatcher ? { dispatcher } : {} })
+      socket.binaryType = 'arraybuffer'
+    } catch (error) {
       reject(new PreFirstFrameError('OpenCode Go WebSocket could not be created', undefined, { cause: error })); return
     }
     const cleanup = (): void => {
@@ -223,9 +287,12 @@ function openSocket(factory: WebSocketFactory, url: string, headers: Record<stri
       signal?.removeEventListener('abort', onAbort)
     }
     const onOpen = (): void => { cleanup(); resolve(socket) }
-    const onError = (): void => { cleanup(); try { socket.close() } catch {} ; reject(new PreFirstFrameError('OpenCode Go WebSocket handshake failed')) }
-    const onAbort = (): void => { cleanup(); try { socket.close() } catch {} ; reject(signal?.reason) }
-    const timer = setTimeout(() => { cleanup(); try { socket.close() } catch {} ; reject(new PreFirstFrameError('OpenCode Go WebSocket handshake timeout', 'first_frame_timeout')) }, timeoutMs)
+    const onError = (): void => { cleanup(); closeQuietly(socket); reject(new PreFirstFrameError('OpenCode Go WebSocket handshake failed')) }
+    const onAbort = (): void => { cleanup(); closeQuietly(socket); reject(signal?.reason) }
+    const timer = setTimeout(() => {
+      cleanup(); closeQuietly(socket)
+      reject(new PreFirstFrameError('OpenCode Go WebSocket handshake timeout', 'first_frame_timeout'))
+    }, timeoutMs)
     socket.addEventListener('open', onOpen)
     socket.addEventListener('error', onError)
     socket.addEventListener('close', onError)
@@ -243,8 +310,8 @@ export class GoResponsesWebSocketPool {
   private readonly sessions = new Map<string, SessionState>()
   private readonly factory: WebSocketFactory
   private readonly now: () => number
-  private disposed = false
   private readonly options: GoWebSocketPoolOptions
+  private disposed = false
 
   constructor(options: GoWebSocketPoolOptions = {}) {
     this.options = options
@@ -260,12 +327,16 @@ export class GoResponsesWebSocketPool {
     sessionId: string
     http: typeof globalThis.fetch
     dispatcher?: Dispatcher
+    /** Identifies the proxy route; a different value uses a different socket. */
+    proxyKey?: string
     settings: GoWebSocketOptions
     mode: GoTransportMode
-    /** Called once, right before the first frame of a turn is sent. */
+    /** Called once per turn, right before the first frame is sent; a throw cancels the turn. */
     onSend?: () => void
+    /** An error event the server sent after the turn started streaming. */
+    onStreamError?: (error: GoWebSocketStreamError) => void
   }): typeof globalThis.fetch {
-    const { sessionId, http, dispatcher, settings, mode, onSend } = params
+    const { sessionId, http, dispatcher, proxyKey = '', settings, mode } = params
     return async (input, init) => {
       const url = requestURL(input)
       let body: Json | undefined
@@ -273,28 +344,37 @@ export class GoResponsesWebSocketPool {
         try { const parsed: unknown = JSON.parse(init.body); if (isRecord(parsed) && parsed.stream === true) body = parsed } catch {}
       }
       if (!body || mode === 'http' || this.disposed) return http(input, init)
-      const state = this.state(sessionId)
+      init?.signal?.throwIfAborted()
+      const headers = headerRecord(init)
+      const state = this.state(sessionId, headers.authorization ?? '', proxyKey)
       if (mode === 'auto' && state.pausedUntil > this.now()) return http(input, init)
-      if (state.entry?.busy) return http(input, init)
+      if (state.busy) return http(input, init)
+      state.busy = true
       try {
-        return await this.send(sessionId, state, url, body, init, dispatcher, settings, onSend)
+        return await this.send(state, url, body, headers, init?.signal, dispatcher, settings, params)
       } catch (error) {
+        state.busy = false
+        if (error instanceof SendRejected) throw error.error
         if (!(error instanceof PreFirstFrameError) || init?.signal?.aborted) throw error
-        state.failures++
         this.emit({ kind: 'fallback', sessionId, detail: error.code ?? error.message })
-        if (mode === 'auto' && state.failures >= settings.failureThreshold) {
-          state.pausedUntil = this.now() + settings.pauseMs
-          state.failures = 0
-          this.emit({ kind: 'paused', sessionId, detail: String(settings.pauseMs) })
+        // API errors and the connection limit say nothing about the transport.
+        if (error.code !== ERROR_FRAME_CODE && error.code !== CONNECTION_LIMIT_CODE) {
+          state.failures++
+          if (mode === 'auto' && state.failures >= settings.failureThreshold) {
+            state.pausedUntil = this.now() + settings.pauseMs
+            state.failures = 0
+            this.emit({ kind: 'paused', sessionId, detail: String(settings.pauseMs) })
+          }
         }
         return http(input, init)
       }
     }
   }
 
-  private state(sessionId: string): SessionState {
-    let state = this.sessions.get(sessionId)
-    if (!state) { state = { failures: 0, pausedUntil: 0 }; this.sessions.set(sessionId, state) }
+  private state(sessionId: string, authorization: string, proxyKey: string): SessionState {
+    const key = createHash('sha256').update(`${sessionId}\0${authorization}\0${proxyKey}`).digest('base64url')
+    let state = this.sessions.get(key)
+    if (!state) { state = { sessionId, busy: false, failures: 0, pausedUntil: 0 }; this.sessions.set(key, state) }
     return state
   }
 
@@ -302,56 +382,102 @@ export class GoResponsesWebSocketPool {
     try { this.options.onEvent?.(event) } catch {}
   }
 
-  private async socketFor(sessionId: string, state: SessionState, url: string, headers: Record<string, string>,
-    dispatcher: Dispatcher | undefined, settings: GoWebSocketOptions, signal: AbortSignal | undefined | null): Promise<SocketEntry> {
-    const key = stableJson([url, headers.authorization ?? '', dispatcher === undefined])
+  private evict(state: SessionState, entry: SocketEntry | undefined = state.entry): void {
+    if (!entry) return
+    if (entry.idleTimer) clearTimeout(entry.idleTimer)
+    entry.continuation = undefined
+    if (state.entry === entry) state.entry = undefined
+    closeQuietly(entry.socket)
+    this.forgetIfIdle(state)
+  }
+
+  private forgetIfIdle(state: SessionState): void {
+    if (state.entry || state.busy || state.pausedUntil > this.now() || state.failures > 0) return
+    for (const [key, value] of this.sessions) if (value === state) this.sessions.delete(key)
+  }
+
+  private armIdle(state: SessionState, entry: SocketEntry, settings: GoWebSocketOptions): void {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer)
+    entry.idleTimer = setTimeout(() => {
+      if (state.entry !== entry || state.busy) return
+      this.emit({ kind: 'idle-close', sessionId: state.sessionId })
+      this.evict(state, entry)
+    }, settings.idleTimeoutMs)
+    entry.idleTimer.unref?.()
+  }
+
+  private async socketFor(state: SessionState, url: string, headers: Record<string, string>,
+    dispatcher: Dispatcher | undefined, settings: GoWebSocketOptions, signal: AbortSignal | undefined | null, deadline: number): Promise<SocketEntry> {
     const current = state.entry
-    if (current && current.key === key && current.socket.readyState === WebSocket.OPEN && this.now() - current.openedAt < settings.maxSocketAgeMs) {
-      this.emit({ kind: 'reuse', sessionId })
+    if (current && current.url === url && current.socket.readyState === WebSocket.OPEN && this.now() - current.openedAt < settings.maxSocketAgeMs) {
+      if (current.idleTimer) clearTimeout(current.idleTimer)
+      this.emit({ kind: 'reuse', sessionId: state.sessionId })
       return current
     }
-    if (current) { state.entry = undefined; try { current.socket.close() } catch {} }
-    const socket = await openSocket(this.factory, websocketURL(url), headers, dispatcher, settings.firstFrameTimeoutMs, signal)
-    const entry: SocketEntry = { socket, openedAt: this.now(), busy: false, key }
-    socket.addEventListener('close', () => { if (state.entry === entry) state.entry = undefined })
+    if (current) this.evict(state, current)
+    const socket = await openSocket(this.factory, websocketURL(url), headers, dispatcher, remaining(deadline), signal)
+    const entry: SocketEntry = { socket, openedAt: this.now(), url }
+    socket.addEventListener('close', () => {
+      if (entry.idleTimer) clearTimeout(entry.idleTimer)
+      if (state.entry === entry) { state.entry = undefined; this.forgetIfIdle(state) }
+    })
+    if (this.disposed) { closeQuietly(socket); throw new PreFirstFrameError('OpenCode Go WebSocket pool is disposed') }
     state.entry = entry
-    this.emit({ kind: 'open', sessionId })
+    this.emit({ kind: 'open', sessionId: state.sessionId })
     return entry
   }
 
-  private async send(sessionId: string, state: SessionState, url: string, fullBody: Json, init: RequestInit | undefined,
-    dispatcher: Dispatcher | undefined, settings: GoWebSocketOptions, onSend?: () => void): Promise<Response> {
-    const signal = init?.signal
-    const headers = headerRecord(init)
+  private async send(state: SessionState, url: string, fullBody: Json, rawHeaders: Record<string, string>,
+    signal: AbortSignal | undefined | null, dispatcher: Dispatcher | undefined, settings: GoWebSocketOptions,
+    hooks: { onSend?: () => void; onStreamError?: (error: GoWebSocketStreamError) => void }): Promise<Response> {
+    const sessionId = state.sessionId
+    const headers = { ...rawHeaders }
     for (const name of ['content-type', 'content-length', 'accept', 'openai-beta']) delete headers[name]
     headers['openai-beta'] = OPENAI_BETA_RESPONSES_WEBSOCKETS
-    const entry = await this.socketFor(sessionId, state, url, headers, dispatcher, settings, signal)
-    entry.busy = true
+    const deadline = Date.now() + settings.firstFrameTimeoutMs
     const base: Json = { ...fullBody }
     delete base.stream
     delete base.background
     if (settings.store) base.store = true
 
-    const attempt = async (useContinuation: boolean): Promise<{ queue: FrameQueue; first: { raw: string; event: Json } }> => {
+    let entry: SocketEntry | undefined
+    try {
+      entry = await this.socketFor(state, url, headers, dispatcher, settings, signal, deadline)
+    } catch (error) {
+      throw error instanceof PreFirstFrameError || signal?.aborted ? error
+        : new PreFirstFrameError(error instanceof Error ? error.message : String(error), undefined, { cause: error })
+    }
+    const socketEntry = entry
+    try {
+      signal?.throwIfAborted()
+      try { hooks.onSend?.() } catch (error) { throw new SendRejected(error) }
+    } catch (error) {
+      // The socket is healthy; nothing was sent on it.
+      this.armIdle(state, socketEntry, settings)
+      throw error
+    }
+
+    const attempt = async (useContinuation: boolean): Promise<{ queue: FrameQueue; first: { event: Json } }> => {
       let frame: Json = base
-      const delta = useContinuation && entry.continuation ? continuationDelta(base, entry.continuation) : undefined
-      if (delta && entry.continuation) {
-        frame = { ...base, previous_response_id: entry.continuation.responseId, input: delta }
+      const continuation = useContinuation ? socketEntry.continuation : undefined
+      const delta = continuation ? continuationDelta(base, continuation) : undefined
+      if (delta && continuation) {
+        frame = { ...base, previous_response_id: continuation.responseId, input: delta }
         this.emit({ kind: 'delta', sessionId, inputItems: delta.length })
       } else {
         this.emit({ kind: 'full', sessionId, inputItems: Array.isArray(base.input) ? base.input.length : 0 })
       }
-      entry.continuation = undefined
-      const queue = new FrameQueue(entry.socket, signal)
+      socketEntry.continuation = undefined
+      const queue = new FrameQueue(socketEntry.socket, signal)
       try {
-        onSend?.()
-        entry.socket.send(JSON.stringify({ type: 'response.create', ...frame }))
-        const first = await queue.next(settings.firstFrameTimeoutMs)
+        socketEntry.socket.send(JSON.stringify({ type: 'response.create', ...frame }))
+        const first = await queue.next(remaining(deadline))
         if (first.event.type === 'error' || first.event.type === 'response.failed') {
           const { code, message } = eventError(first.event)
           queue.finish()
           if (code === PREVIOUS_NOT_FOUND_CODE && frame !== base) throw new PreFirstFrameError(message, code)
-          throw new PreFirstFrameError(message, code ?? 'error_frame')
+          if (code === CONNECTION_LIMIT_CODE) throw new PreFirstFrameError(message, code)
+          throw new PreFirstFrameError(message, ERROR_FRAME_CODE)
         }
         return { queue, first }
       } catch (error) {
@@ -361,7 +487,7 @@ export class GoResponsesWebSocketPool {
       }
     }
 
-    let started: { queue: FrameQueue; first: { raw: string; event: Json } }
+    let started: { queue: FrameQueue; first: { event: Json } }
     try {
       try {
         started = await attempt(true)
@@ -371,69 +497,75 @@ export class GoResponsesWebSocketPool {
         started = await attempt(false)
       }
     } catch (error) {
-      entry.busy = false
-      if (error instanceof PreFirstFrameError && error.code !== CONNECTION_LIMIT_CODE && error.code !== 'error_frame') {
-        // A dead or confused socket is not reused.
-        if (state.entry === entry) state.entry = undefined
-        try { entry.socket.close() } catch {}
-      }
+      const healthy = error instanceof PreFirstFrameError && (error.code === ERROR_FRAME_CODE || error.code === CONNECTION_LIMIT_CODE)
+      // A turn the server finished with an error leaves a usable socket; anything
+      // else (timeouts, aborts, dead sockets) may leave a response in flight on it.
+      if (healthy) this.armIdle(state, socketEntry, settings)
+      else this.evict(state, socketEntry)
       throw error
     }
     state.failures = 0
 
     const { queue, first } = started
     const encoder = new TextEncoder()
-    const frameBytes = (frame: { raw: string; event: Json }): Uint8Array =>
-      encoder.encode(`event: ${String(frame.event.type)}\ndata: ${frame.raw}\n\n`)
-    let pending: { raw: string; event: Json } | undefined = first
-    const finish = (frame: { raw: string; event: Json }): void => {
-      const response = isRecord(frame.event.response) ? frame.event.response : undefined
-      if (frame.event.type === 'response.completed' && typeof response?.id === 'string') {
-        entry.continuation = { body: base, responseId: response.id }
-      }
+    const frameBytes = (frame: { event: Json }): Uint8Array =>
+      encoder.encode(`event: ${String(frame.event.type)}\ndata: ${JSON.stringify(frame.event)}\n\n`)
+    let pending: { event: Json } | undefined = first
+    let settled = false
+    const settle = (ok: boolean, frame?: { event: Json }): void => {
+      if (settled) return
+      settled = true
       queue.finish()
-      entry.busy = false
+      state.busy = false
+      const response = frame && isRecord(frame.event.response) ? frame.event.response : undefined
+      if (ok && frame?.event.type === 'response.completed' && typeof response?.id === 'string') {
+        const output = Array.isArray(response.output) ? response.output : []
+        socketEntry.continuation = {
+          body: base, responseId: response.id,
+          outputIds: output.filter(isRecord).map(item => item.id).filter((id): id is string => typeof id === 'string'),
+        }
+        this.armIdle(state, socketEntry, settings)
+      } else if (ok) {
+        this.armIdle(state, socketEntry, settings)
+      } else {
+        this.evict(state, socketEntry)
+      }
     }
     const stream = new ReadableStream<Uint8Array>({
       pull: async controller => {
         try {
           const frame = pending ?? await queue.next()
           pending = undefined
+          const type = String(frame.event.type)
+          if (type === 'error' || type === 'response.failed') {
+            try { hooks.onStreamError?.(eventError(frame.event)) } catch {}
+          }
           controller.enqueue(frameBytes(frame))
-          if (TERMINAL_EVENTS.has(String(frame.event.type))) {
-            finish(frame)
+          if (TERMINAL_EVENTS.has(type)) {
+            settle(true, frame)
             controller.close()
           }
         } catch (error) {
-          queue.finish()
-          entry.busy = false
-          entry.continuation = undefined
-          if (state.entry === entry) state.entry = undefined
-          try { entry.socket.close() } catch {}
+          settle(false)
           this.emit({ kind: 'mid-stream-error', sessionId, detail: error instanceof Error ? error.message : String(error) })
           controller.error(error)
         }
       },
-      cancel: () => {
-        queue.finish()
-        entry.busy = false
-        entry.continuation = undefined
-        if (state.entry === entry) state.entry = undefined
-        try { entry.socket.close() } catch {}
-      },
+      cancel: () => { settle(false) },
     })
     return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream', 'x-dsh-go-transport': 'websocket' } })
   }
 
-  /** Drop the session's socket and continuation. */
-  closeSession(sessionId: string): void {
-    const state = this.sessions.get(sessionId)
-    this.sessions.delete(sessionId)
-    try { state?.entry?.socket.close() } catch {}
-  }
+  /** Number of tracked sessions (for diagnostics and tests). */
+  get size(): number { return this.sessions.size }
 
   dispose(): void {
     this.disposed = true
-    for (const id of [...this.sessions.keys()]) this.closeSession(id)
+    for (const state of [...this.sessions.values()]) {
+      if (state.entry?.idleTimer) clearTimeout(state.entry.idleTimer)
+      if (state.entry) closeQuietly(state.entry.socket)
+      state.entry = undefined
+    }
+    this.sessions.clear()
   }
 }

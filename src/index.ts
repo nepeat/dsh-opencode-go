@@ -216,6 +216,11 @@ export function apply(ctx: Context, raw?: OpencodeGoConfig | LiveConfig): void {
       ctx.logger.warn(`llm-opencode-go: unusable replay state on assistant history; sending provider-neutral content (${reason})`)
     },
     onBadgeStale: () => { ctx.emit('llm/models-updated', PROVIDER_ID) },
+    onTransportEvent: (event: { kind: string; sessionId: string; detail?: string }) => {
+      if (event.kind === 'fallback') ctx.logger.info(`llm-opencode-go: WebSocket unavailable for this turn, using HTTP (${event.detail ?? 'unknown'})`)
+      else if (event.kind === 'paused') ctx.logger.warn(`llm-opencode-go: WebSocket paused for a session after repeated failures; HTTP for ${Math.round(Number(event.detail) / 1000)}s`)
+      else if (event.kind === 'mid-stream-error') ctx.logger.warn(`llm-opencode-go: WebSocket turn failed mid-stream (${event.detail ?? 'unknown'})`)
+    },
     onModelWarning: (detail: { model: string; reason: string }) => {
       const key = detail.model + '\u0000' + detail.reason
       if (warnedModelSettings.has(key)) return

@@ -181,6 +181,23 @@
 
 ---
 
+## 🔌 Responses WebSocket 通道
+
+OpenCode Go 的 Responses 接口除 HTTP 外还提供 WebSocket 通道（官方 OpenCode 客户端使用的同一通道）。在同一连接上，延续上一轮的请求只发送新增条目，并用 `previous_response_id` 串联，不再重发整段历史：实测每轮约 320 B，而非约 30 KB。解码速度不变，节省的是上行体积，会话越长越明显。
+
+> **行为变更：** 默认 `transport: auto` 时，目录中原生支持 Responses 的模型（gpt-*-luna、grok、muse 等）会优先走 WebSocket。设为 `transport: http` 可保持原有行为。chat-completions 模型只有列入 `websocketModels` 才会使用 WebSocket。
+
+| 设置 | 默认值 | 说明 |
+|---|---|---|
+| `transport` | `auto` | `auto`：先 WebSocket，失败回退 HTTP，连续传输失败后对该会话暂停 WebSocket。`websocket`：同上但不暂停。`http`：从不使用 WebSocket。 |
+| `websocketModels` | `[]` | 以 Responses WebSocket 运行的 chat-completions 模型（支持 `*` 通配），如 `["deepseek-*", "glm-*"]`。WebSocket 不可用时照常走 chat completions。 |
+| `websocketFirstFrameTimeoutMs` | `15000` | 建连加首帧的总时限，超时则本轮改走 HTTP。 |
+| `websocketStore` | `false` | WebSocket 轮次发送 `store: true`；串联本身不需要。 |
+
+回退规则遵循 Duskriver/dsh-opencode-go#135：首帧之前的握手失败、连接中断、首帧超时或错误帧，本轮改走 HTTP（调用方尚未收到任何内容，不会重复执行；对 `websocketModels` 中的模型即其原生 chat completions）；`websocket_connection_limit_reached` 本轮直接走 HTTP，不再新开连接；`previous_response_not_found` 在同一连接上完整重发一次；首帧之后的失败作为本次请求的错误返回，绝不重放，其中的限流、额度与凭据错误会像 HTTP 一样触发多账号容灾。只有传输失败计入暂停，API 错误（上下文过长、429）不计。
+
+只有当请求原样包含上一轮响应的输出条目（按 id 匹配）且其余字段未变时才串联，否则发送完整输入。连接按会话、凭据和代理分别保持，空闲 5 分钟关闭，45 分钟轮换，任何中止或失败的轮次后都会关闭。没有会话 id 的调用和免费通道从不使用 WebSocket。回退、暂停与流中失败都会记录日志。
+
 ## ⚙️ 模型自定义与高级设置
 
 ### 模型目录与参数覆盖

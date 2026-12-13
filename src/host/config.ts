@@ -82,8 +82,10 @@ const fields = {
     .description({ zh: '传输方式：auto 先 WebSocket 后 HTTP', en: 'Transport: auto tries WebSocket first, then HTTP' } as never),
   websocketModels: z.array(z.string().required()).default([])
     .description({ zh: '经 Responses WebSocket 运行的 chat-completions 模型（* 通配）', en: 'Chat-completions models (* wildcard) to run as Responses over WebSocket' } as never),
-  websocketFirstFrameTimeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(15_000),
-  websocketStore: z.boolean().default(false),
+  websocketFirstFrameTimeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(15_000)
+    .description({ zh: 'WebSocket 建连加首帧的总时限（毫秒），超时则改走 HTTP', en: 'Budget (ms) for opening the WebSocket and its first frame before the turn falls back to HTTP' } as never),
+  websocketStore: z.boolean().default(false)
+    .description({ zh: 'WebSocket 轮次发送 store=true', en: 'Send store=true on WebSocket turns' } as never),
   modelLimits: z.dict(z.union([z.const(null), z.object({
     contextWindow: z.union([z.const(null), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]),
     maxTokens: z.union([z.const(null), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]),

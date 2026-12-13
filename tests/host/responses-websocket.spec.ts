@@ -46,7 +46,8 @@ async function server(handler: Handler, options: { refuse?: boolean } = {}) {
   })
   cleanups.push(() => new Promise<void>(resolve => { for (const client of wss.clients) client.terminate(); wss.close(() => resolve()) }))
   const { port } = wss.address() as { port: number }
-  return { baseUrl: `http://127.0.0.1:${port}/v1`, frames, handshakes, connections: () => connections }
+  return { baseUrl: `http://127.0.0.1:${port}/v1`, frames, handshakes, connections: () => connections,
+    openClients: () => [...wss.clients].filter(client => client.readyState === client.OPEN).length }
 }
 
 function send(socket: ServerSocket, events: Frame[]): void {
@@ -188,6 +189,150 @@ describe('Responses over WebSocket', () => {
     expect(events.some(event => event.kind === 'paused')).toBe(true)
   })
 
+  it('closes a socket whose turn was aborted before the first frame, so the next turn cannot read its answer', async () => {
+    const gateway = await server((frame, socket, index) => {
+      if (index === 0) setTimeout(() => { if (socket.readyState === socket.OPEN) send(socket, textTurn('resp_A', 'ANSWER-FOR-A')) }, 300)
+      else send(socket, textTurn('resp_B', 'answer for b'))
+    })
+    const http = vi.fn<typeof globalThis.fetch>()
+    const events: GoWebSocketEvent[] = []
+    const fetchImpl = pool(events).fetchFor({ sessionId: 's', http, settings, mode: 'auto' })
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(new Error('user stop')), 100)
+    const aborted = responsesStream(model(gateway.baseUrl), { messages: [user('a')] } as any,
+      { apiKey: 'k', fetch: fetchImpl, signal: controller.signal, cacheRetention: 'none' } as any)
+    for await (const event of aborted as AsyncIterable<any>) if (event.type === 'error' || event.type === 'done') break
+    await new Promise(resolve => setTimeout(resolve, 400))
+    const next = await run(fetchImpl, gateway.baseUrl, [user('b')])
+    expect(next.text).toBe('answer for b')
+    expect(gateway.connections()).toBe(2)
+    expect(events.filter(event => event.kind === 'reuse')).toHaveLength(0)
+    expect(http).not.toHaveBeenCalled()
+  })
+
+  it('opens one socket for overlapping first turns in a session and sends the other over HTTP', async () => {
+    const gateway = await server((_frame, socket) => setTimeout(() => send(socket, textTurn('resp_1', 'ws')), 50))
+    const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'http')))
+    const fetchImpl = pool().fetchFor({ sessionId: 's', http, settings, mode: 'auto' })
+    const results = await Promise.all([run(fetchImpl, gateway.baseUrl, [user('a')]), run(fetchImpl, gateway.baseUrl, [user('b')])])
+    expect(results.map(result => result.text).sort()).toEqual(['http', 'ws'])
+    expect(gateway.connections()).toBe(1)
+    expect(http).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads binary frames instead of throwing in the listener', async () => {
+    const gateway = await server((_frame, socket) => { for (const event of textTurn('resp_1', 'binary ok')) socket.send(Buffer.from(JSON.stringify(event)), { binary: true }) })
+    const result = await run(pool().fetchFor({ sessionId: 's', http: vi.fn(), settings, mode: 'auto' }), gateway.baseUrl, [user('hi')])
+    expect(result.error).toBeUndefined()
+    expect(result.text).toBe('binary ok')
+  })
+
+  it('rethrows an onSend rejection without falling back, pausing or closing the socket', async () => {
+    const gateway = await server((_frame, socket) => send(socket, textTurn('resp_1', 'ok')))
+    const http = vi.fn<typeof globalThis.fetch>()
+    const events: GoWebSocketEvent[] = []
+    const p = pool(events)
+    let refuse = false
+    const fetchImpl = p.fetchFor({ sessionId: 's', http, settings, mode: 'auto', onSend: () => { if (refuse) throw new Error('account skipped') } })
+    await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    refuse = true
+    // pi-ai's SDK rewords thrown fetch errors; check the shim's own rejection directly.
+    for (let i = 0; i < 3; i++) {
+      await expect(fetchImpl(`${gateway.baseUrl}/responses`, {
+        method: 'POST', headers: { authorization: 'Bearer fixture-key' }, body: JSON.stringify({ stream: true, model: 'm', input: [] }),
+      })).rejects.toThrow('account skipped')
+    }
+    refuse = false
+    expect((await run(fetchImpl, gateway.baseUrl, [user('again')])).text).toBe('ok')
+    expect(http).not.toHaveBeenCalled()
+    expect(gateway.connections()).toBe(1)
+    expect(events.some(event => event.kind === 'paused' || event.kind === 'fallback')).toBe(false)
+  })
+
+  it('does not send a turn whose signal is already aborted', async () => {
+    const gateway = await server((_frame, socket) => send(socket, textTurn('resp_1', 'ok')))
+    const controller = new AbortController()
+    controller.abort(new Error('already'))
+    const fetchImpl = pool().fetchFor({ sessionId: 's', http: vi.fn(), settings, mode: 'auto' })
+    await expect(fetchImpl(`${gateway.baseUrl}/responses`, { method: 'POST', body: JSON.stringify({ stream: true, input: [] }), signal: controller.signal }))
+      .rejects.toThrow('already')
+    expect(gateway.frames).toHaveLength(0)
+  })
+
+  it('reports error events after the first frame and leaves no continuation', async () => {
+    const gateway = await server((_frame, socket, index) => {
+      if (index === 0) send(socket, [{ type: 'response.created', response: { id: 'resp_x' } }, { type: 'response.failed', response: { id: 'resp_x', error: { code: 'rate_limit_exceeded', message: 'slow down' } } }])
+      else send(socket, textTurn('resp_2', 'fresh'))
+    })
+    const errors: unknown[] = []
+    const events: GoWebSocketEvent[] = []
+    const fetchImpl = pool(events).fetchFor({ sessionId: 's', http: vi.fn(), settings, mode: 'auto', onStreamError: error => errors.push(error) })
+    const failed = await run(fetchImpl, gateway.baseUrl, [user('a')])
+    expect(failed.error).toBeDefined()
+    expect(errors).toEqual([{ code: 'rate_limit_exceeded', message: 'slow down' }])
+    await run(fetchImpl, gateway.baseUrl, [user('a'), user('b')])
+    expect(gateway.frames[1]).not.toHaveProperty('previous_response_id')
+    expect(events.filter(event => event.kind === 'delta')).toHaveLength(0)
+  })
+
+  it('does not count API error frames toward the pause', async () => {
+    const gateway = await server((_frame, socket) => socket.send(JSON.stringify({ type: 'error', error: { code: 'context_length_exceeded', message: 'too long' } })))
+    const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'http')))
+    const events: GoWebSocketEvent[] = []
+    const fetchImpl = pool(events).fetchFor({ sessionId: 's', http, settings, mode: 'auto' })
+    for (let i = 0; i < 3; i++) await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    expect(events.some(event => event.kind === 'paused')).toBe(false)
+    expect(gateway.frames).toHaveLength(3)
+    expect(gateway.connections()).toBe(1)
+  })
+
+  it('uses a separate socket per credential', async () => {
+    const gateway = await server((_frame, socket) => send(socket, textTurn('resp_1', 'ok')))
+    const p = pool()
+    const fetchImpl = p.fetchFor({ sessionId: 's', http: vi.fn(), settings, mode: 'auto' })
+    const runWithKey = (apiKey: string) => (async () => {
+      const events = responsesStream(model(gateway.baseUrl), { messages: [user('hi')] } as any, { apiKey, fetch: fetchImpl, cacheRetention: 'none' } as any)
+      for await (const event of events as AsyncIterable<any>) if (event.type === 'done' || event.type === 'error') return event.type
+    })()
+    expect(await runWithKey('key-a')).toBe('done')
+    expect(await runWithKey('key-b')).toBe('done')
+    expect(await runWithKey('key-a')).toBe('done')
+    expect(gateway.connections()).toBe(2)
+    expect(new Set(gateway.handshakes.map(headers => headers.authorization))).toEqual(new Set(['Bearer key-a', 'Bearer key-b']))
+  })
+
+  it('closes idle sockets and forgets the session', async () => {
+    const gateway = await server((_frame, socket) => send(socket, textTurn('resp_1', 'ok')))
+    const events: GoWebSocketEvent[] = []
+    const p = pool(events)
+    await run(p.fetchFor({ sessionId: 's', http: vi.fn(), settings: { ...settings, idleTimeoutMs: 100 }, mode: 'auto' }), gateway.baseUrl, [user('hi')])
+    expect(p.size).toBe(1)
+    await new Promise(resolve => setTimeout(resolve, 250))
+    expect(events.map(event => event.kind)).toContain('idle-close')
+    expect(p.size).toBe(0)
+  })
+
+  it('replaces a socket older than maxSocketAgeMs', async () => {
+    const gateway = await server((_frame, socket) => send(socket, textTurn('resp_1', 'ok')))
+    let now = 1_000
+    const p = new GoResponsesWebSocketPool({ now: () => now })
+    cleanups.push(() => p.dispose())
+    const fetchImpl = p.fetchFor({ sessionId: 's', http: vi.fn(), settings: { ...settings, maxSocketAgeMs: 1_000 }, mode: 'auto' })
+    await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    now += 5_000
+    await run(fetchImpl, gateway.baseUrl, [user('hi')])
+    expect(gateway.connections()).toBe(2)
+  })
+
+  it('closes every socket on dispose', async () => {
+    const gateway = await server((_frame, socket) => send(socket, textTurn('resp_1', 'ok')))
+    const p = new GoResponsesWebSocketPool()
+    await run(p.fetchFor({ sessionId: 's', http: vi.fn(), settings, mode: 'auto' }), gateway.baseUrl, [user('hi')])
+    p.dispose()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(gateway.openClients()).toBe(0)
+  })
+
   it('goes straight to HTTP in http mode', async () => {
     const gateway = await server(() => {})
     const http = vi.fn<typeof globalThis.fetch>(async () => sseResponse(textTurn('resp_http', 'http')))
@@ -198,12 +343,20 @@ describe('Responses over WebSocket', () => {
 })
 
 describe('continuationDelta', () => {
-  const previous = { body: { model: 'm', tools: [], input: [{ role: 'user', content: 'a' }] }, responseId: 'r1' }
+  const previous = { body: { model: 'm', tools: [], input: [{ role: 'user', content: 'a' }] }, responseId: 'r1', outputIds: ['rs', 'msg', 'fc'] }
+  const replay = [{ type: 'reasoning', id: 'rs' }, { type: 'message', role: 'assistant', id: 'msg', content: [] }, { type: 'function_call', id: 'fc', call_id: 'c' }]
   it('drops the replayed assistant output and keeps the new items', () => {
     expect(continuationDelta({ model: 'm', tools: [], input: [
-      { role: 'user', content: 'a' }, { type: 'reasoning', id: 'rs' }, { type: 'message', role: 'assistant', content: [] },
-      { type: 'function_call', call_id: 'c' }, { type: 'function_call_output', call_id: 'c', output: 'x' },
+      { role: 'user', content: 'a' }, ...replay, { type: 'function_call_output', call_id: 'c', output: 'x' },
     ] }, previous)).toEqual([{ type: 'function_call_output', call_id: 'c', output: 'x' }])
+  })
+  it('refuses when the replayed output is not the completed response (a dropped turn)', () => {
+    expect(continuationDelta({ model: 'm', tools: [], input: [{ role: 'user', content: 'a' }, { role: 'user', content: 'b' }] }, previous)).toBeUndefined()
+    expect(continuationDelta({ model: 'm', tools: [], input: [{ role: 'user', content: 'a' }, replay[0], replay[1], { role: 'user', content: 'b' }] }, previous)).toBeUndefined()
+  })
+  it('refuses replayed output items without ids', () => {
+    expect(continuationDelta({ model: 'm', tools: [], input: [{ role: 'user', content: 'a' }, { type: 'message', role: 'assistant', content: [] }, { role: 'user', content: 'b' }] },
+      { ...previous, outputIds: ['x'] })).toBeUndefined()
   })
   it('refuses a request whose other fields changed', () => {
     expect(continuationDelta({ model: 'm', tools: [{ name: 't' }], input: [{ role: 'user', content: 'a' }, { role: 'user', content: 'b' }] }, previous)).toBeUndefined()

@@ -179,21 +179,23 @@ When enabled:
 
 ---
 
-## 🔌 Responses over WebSocket (opt-in per model)
+## 🔌 Responses over WebSocket
 
-OpenCode Go serves the Responses API over a WebSocket as well as HTTP (the channel the official OpenCode client uses). On a socket, a turn that extends the previous one sends only the new items, chained with `previous_response_id`, instead of the whole history (a measured delta turn: about 321 B vs 13.6 KB).
+OpenCode Go serves the Responses API over a WebSocket as well as HTTP (the channel the official OpenCode client uses). On a socket, a turn that extends the previous one sends only the new items, chained with `previous_response_id`, instead of the whole history: in a measured session, about 320 B per turn instead of about 30 KB. Decode speed is unchanged; the saving is upload size, which grows with long sessions.
+
+> **Behaviour change:** with the default `transport: auto`, models the catalog lists as Responses-native (gpt-*-luna, grok, muse, …) try WebSocket first. Set `transport: http` to keep the previous behaviour. Chat-completions models use WebSocket only when listed in `websocketModels`.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `transport` | `auto` | `auto`: WebSocket first, HTTP fallback, pause WebSocket for a session after repeated failures. `websocket`: the same without pausing. `http`: never WebSocket. |
-| `websocketModels` | `[]` | Chat-completions models (`*` wildcard) to run as Responses over WebSocket, e.g. `["deepseek-v4.1-flash*"]`. Catalog-native Responses models always try WebSocket unless `transport: http`. |
-| `websocketFirstFrameTimeoutMs` | `15000` | Open + first server frame budget before the turn falls back. |
-| `websocketStore` | `false` | Send `store: true` on WebSocket turns. |
+| `transport` | `auto` | `auto`: WebSocket first, HTTP fallback, and WebSocket paused for a session after repeated transport failures. `websocket`: the same without pausing. `http`: never WebSocket. |
+| `websocketModels` | `[]` | Chat-completions models (`*` wildcard) to run as Responses over WebSocket, e.g. `["deepseek-*", "glm-*"]`. If WebSocket is unavailable they run on chat completions as before. |
+| `websocketFirstFrameTimeoutMs` | `15000` | One budget for opening the socket and receiving the turn's first frame; past it the turn goes over HTTP. |
+| `websocketStore` | `false` | Send `store: true` on WebSocket turns. Not needed for chaining. |
 
 ```yaml
 - id: opencode-go
   config:
-    websocketModels: ['deepseek-*']
+    websocketModels: ['deepseek-*', 'glm-*', 'kimi-*']
 ```
 
 Fallback follows Duskriver/dsh-opencode-go#135:
@@ -201,9 +203,10 @@ Fallback follows Duskriver/dsh-opencode-go#135:
 - a refused handshake, a dead socket, a first-frame timeout or an error frame before the first event sends the turn over HTTP. Nothing reached the caller, so nothing runs twice. For a model listed in `websocketModels`, "HTTP" means its own catalog protocol (chat completions), not Responses.
 - `websocket_connection_limit_reached` sends that turn over HTTP without opening another socket.
 - `previous_response_not_found` resends the full input once on the same socket.
-- a failure after the first event is the request's error and is never replayed.
+- a failure after the first event is the request's error and is never replayed. Rate-limit, quota and credential errors reported there feed account failover like their HTTP counterparts.
+- only transport failures count toward pausing; API errors (context too long, a 429) do not.
 
-Sockets are pooled per session, replaced after 45 minutes, and go through `proxyURL` like HTTP. The Free channel never uses WebSocket.
+A turn chains onto the previous response only when the request repeats that response's output items (matched by id) and nothing else changed; otherwise the full input is sent. Sockets are kept per session, credential and proxy, closed after 5 idle minutes, replaced after 45 minutes, and closed after any aborted or failed turn. Calls without a session id, and the Free channel, never use WebSocket. Fallbacks, pauses and mid-stream failures are logged.
 
 ## ⚙️ Model Overrides & Advanced Settings
 

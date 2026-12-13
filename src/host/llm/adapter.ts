@@ -20,6 +20,7 @@ import { normalizeContext } from 'opencode-go-pi-ai'
 import { estimateContextTokens } from 'opencode-go-pi-ai/utils/estimate'
 import {
   LlmError,
+  CONTEXT_WINDOW_EXCEEDED_CODE,
   attributionHeaders,
   contentHasImage,
   resolveRetryPolicy,
@@ -56,7 +57,7 @@ import {
   GoCatalogManager,
   modelBaseURL,
 } from './catalog.ts'
-import { DEFAULT_WEBSOCKET_OPTIONS, GoResponsesWebSocketPool, type GoWebSocketEvent } from './responses-websocket.ts'
+import { DEFAULT_WEBSOCKET_OPTIONS, GoResponsesWebSocketPool, type GoWebSocketEvent, type GoWebSocketStreamError } from './responses-websocket.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   accountFallback,
@@ -115,6 +116,20 @@ export interface OpencodeGoRequestExecutorOptions {
 /** True when `id` matches one of the * globs. */
 export function matchesModelPattern(id: string, patterns: readonly string[] | undefined): boolean {
   return (patterns ?? []).some(pattern => new RegExp(`^${pattern.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i').test(id))
+}
+
+/**
+ * The harness failure code for an error event a WebSocket turn reported after it
+ * started streaming (no HTTP status exists there), so account failover and
+ * cooldowns see rate limits, quota and credential errors as on HTTP.
+ */
+export function websocketFailureCode(error: GoWebSocketStreamError): string | undefined {
+  const text = `${error.code ?? ''} ${error.message}`.toLowerCase()
+  if (/rate[_ ]?limit|too many requests|\b429\b/.test(text)) return 'RATE_LIMIT'
+  if (/quota|insufficient|billing|credit|usage limit/.test(text)) return 'QUOTA'
+  if (/invalid[_ ]api[_ ]key|unauthori[sz]ed|authentication|\b401\b|\b403\b/.test(text)) return 'INVALID_CREDENTIAL'
+  if (/context[_ ]length|context window|too many tokens|maximum context/.test(text)) return CONTEXT_WINDOW_EXCEEDED_CODE
+  return undefined
 }
 
 /** Raised by the WebSocket fallback of a model whose catalog protocol is not Responses. */
@@ -264,6 +279,8 @@ export class OpencodeGoRequestExecutor {
     using watchdog = idleWatchdog(upstream, config.streamIdleTimeoutMs, 'LLM_STREAM_IDLE_TIMEOUT')
     using preparation = deadline(watchdog.signal, config.requestPreparationTimeoutMs ?? DEFAULT_REQUEST_PREPARATION_TIMEOUT_MS, 'LLM_PREPARATION_TIMEOUT')
     let sendRejection: { error: unknown } | undefined
+    // Read through a function: closures assign it, which control-flow narrowing can't see.
+    const rejection = (): { error: unknown } | undefined => sendRejection
 
     try {
       const apiKey = snapshot.apiKey ?? await waitWithSignal(
@@ -342,12 +359,16 @@ export class OpencodeGoRequestExecutor {
       const transportMode = config.transport ?? 'auto'
       const nativeResponses = model.api === 'openai-responses'
       const forcedResponses = !nativeResponses && model.source !== 'free' && matchesModelPattern(model.id, config.websocketModels)
-      const useWebSocket = transportMode !== 'http' && model.source !== 'free' && (nativeResponses || forcedResponses)
+      // A socket is pooled per session; calls without one would each open a new socket.
+      const hasSession = typeof options.sessionId === 'string' && options.sessionId.trim() !== ''
+      const useWebSocket = transportMode !== 'http' && model.source !== 'free' && hasSession && (nativeResponses || forcedResponses)
       let nativeFallback = false
+      let websocketStreamError: GoWebSocketStreamError | undefined
       const websocketFetch = !useWebSocket ? undefined : this.websockets.fetchFor({
         sessionId,
         mode: transportMode,
         dispatcher: this.transport.dispatcherFor(config.proxyURL),
+        proxyKey: config.proxyURL,
         settings: {
           ...DEFAULT_WEBSOCKET_OPTIONS,
           firstFrameTimeoutMs: config.websocketFirstFrameTimeoutMs ?? DEFAULT_WEBSOCKET_OPTIONS.firstFrameTimeoutMs,
@@ -359,6 +380,7 @@ export class OpencodeGoRequestExecutor {
           try { snapshot.beforeSend() } catch (error) { sendRejection = { error }; throw error }
           sent = true
         },
+        onStreamError: error => { websocketStreamError = error },
       })
       const callModel: Model<Api> = forcedResponses && useWebSocket
         ? { ...model, api: 'openai-responses', baseUrl: modelBaseURL('openai-responses', config.baseURL), compat: undefined } as Model<Api>
@@ -389,6 +411,8 @@ export class OpencodeGoRequestExecutor {
       try {
         while (true) {
           let result = await waitWithSignal(() => watchdog.next(iterator), watchdog.signal)
+          const rejectedEarly = rejection()
+          if (rejectedEarly) throw rejectedEarly.error
           if (nativeFallback && !produced) {
             // Nothing reached the caller: rerun on the model's own protocol over HTTP.
             nativeFallback = false
@@ -397,7 +421,8 @@ export class OpencodeGoRequestExecutor {
             result = await waitWithSignal(() => watchdog.next(iterator), watchdog.signal)
           }
           if (!result.done) produced = true
-          if (sendRejection) throw sendRejection.error
+          const rejected = rejection()
+          if (rejected) throw rejected.error
           if (timeoutOf(watchdog.signal, 'LLM_REQUEST_TIMEOUT')) throw new LlmError('opencode-go whole request timeout', 'TIMEOUT')
           if (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined) {
             throw new LlmError('opencode-go stream idle timeout', 'TIMEOUT')
@@ -410,7 +435,8 @@ export class OpencodeGoRequestExecutor {
           if (chunk.type === 'finish' && chunk.reason.kind === 'error') {
             const failure = chunk.reason.failure
             const message = await waitWithSignal(() => diagnostics.failureMessage(failure.message), watchdog.signal)
-            const code = await waitWithSignal(() => diagnostics.failureCode(failure.code), watchdog.signal)
+            const websocketCode = websocketStreamError === undefined ? undefined : websocketFailureCode(websocketStreamError)
+            const code = websocketCode ?? await waitWithSignal(() => diagnostics.failureCode(failure.code), watchdog.signal)
             const finished: StreamChunk = { ...chunk, reason: options.signal?.aborted
               ? { kind: 'aborted', failure: { code: 'ABORTED', message: 'opencode-go request aborted by caller' } }
               : { ...chunk.reason, failure: { ...chunk.reason.failure, message, code, ...failureFacts() } } }
@@ -556,6 +582,8 @@ export class OpencodeGoAdapter extends LlmAdapter {
     if (this.badgeClock !== undefined) clearTimeout(this.badgeClock)
     this.badgeClock = undefined
     await Promise.all([
+      // Closes the pooled WebSocket sessions; the free transport is ours, not its.
+      this.requestExecutor.dispose(),
       this.ownsTransport ? this.transport.dispose() : Promise.resolve(),
       this.freeTransport.dispose(),
     ])

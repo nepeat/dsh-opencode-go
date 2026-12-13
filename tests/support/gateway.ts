@@ -13,6 +13,8 @@ export interface MockGateway {
   pushCompletions: (script: CompletionsScript) => void
   /** Frames received over WebSocket (when the gateway was given a websocket handler). */
   websocketFrames: Array<Record<string, unknown>>
+  /** WebSocket clients still open on this gateway. */
+  openWebSockets: () => number
   close: () => Promise<void>
 }
 
@@ -149,6 +151,7 @@ export async function mockGateway(modelListing: {
     headers,
     bodies,
     websocketFrames,
+    openWebSockets: () => [...(wss?.clients ?? [])].filter(client => client.readyState === client.OPEN).length,
     get modelListings() { return modelListings },
     setModelListing: (status, bodyListing) => {
       listing = { status, body: bodyListing }

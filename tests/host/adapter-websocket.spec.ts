@@ -32,7 +32,7 @@ describe('websocketModels through the adapter', () => {
       onTransportEvent: event => events.push(event),
     })
     try {
-      const chunks = await drain(adapter.stream(requestOf()))
+      const chunks = await drain(adapter.stream(requestOf({ sessionId: 'session-ws' })))
       expect(text(chunks as never)).toBe('over ws')
       expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
       expect(gateway.websocketFrames[0]).toMatchObject({ type: 'response.create', model: 'deepseek-v4.1-flash' })
@@ -50,7 +50,7 @@ describe('websocketModels through the adapter', () => {
       resolveApiKey: async () => 'fixture-key',
     })
     try {
-      const chunks = await drain(adapter.stream(requestOf()))
+      const chunks = await drain(adapter.stream(requestOf({ sessionId: 'session-ws' })))
       expect(text(chunks as never)).toBe('hello')
       expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
       expect(gateway.paths.at(-1)).toBe('/chat/completions')
@@ -63,10 +63,42 @@ describe('websocketModels through the adapter', () => {
     gateway.pushCompletions({ events: textEvents })
     const adapter = new OpencodeGoAdapter({ config: () => configOf(gateway.url), resolveApiKey: async () => 'fixture-key' })
     try {
+      const chunks = await drain(adapter.stream(requestOf({ sessionId: 'session-ws' })))
+      expect(text(chunks as never)).toBe('hello')
+      expect(gateway.websocketFrames).toHaveLength(0)
+    } finally { await adapter.dispose() }
+  })
+
+  it('skips WebSocket for a call without a session id', async () => {
+    const gateway = await mockGateway({ ...listing, websocket: () => { throw new Error('should not be used') } })
+    gateway.pushCompletions({ events: textEvents })
+    const adapter = new OpencodeGoAdapter({ config: () => configOf(gateway.url, { websocketModels: ['deepseek-*'] }), resolveApiKey: async () => 'fixture-key' })
+    try {
       const chunks = await drain(adapter.stream(requestOf()))
       expect(text(chunks as never)).toBe('hello')
       expect(gateway.websocketFrames).toHaveLength(0)
     } finally { await adapter.dispose() }
+  })
+
+  it('maps a rate limit reported mid-stream to RATE_LIMIT', async () => {
+    const gateway = await mockGateway({ ...listing, websocket: (_frame, send) => {
+      send({ type: 'response.created', response: { id: 'resp_x' } })
+      send({ type: 'response.failed', response: { id: 'resp_x', error: { code: 'rate_limit_exceeded', message: 'Rate limit reached' } } })
+    } })
+    const adapter = new OpencodeGoAdapter({ config: () => configOf(gateway.url, { websocketModels: ['deepseek-*'] }), resolveApiKey: async () => 'fixture-key' })
+    try {
+      const chunks = await drain(adapter.stream(requestOf({ sessionId: 'session-ws' })))
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT' } } })
+    } finally { await adapter.dispose() }
+  })
+
+  it('closes its WebSocket sessions on dispose', async () => {
+    const gateway = await mockGateway({ ...listing, websocket: (_frame, send) => { for (const event of turn('resp_1', 'over ws')) send(event) } })
+    const adapter = new OpencodeGoAdapter({ config: () => configOf(gateway.url, { websocketModels: ['deepseek-*'] }), resolveApiKey: async () => 'fixture-key' })
+    await drain(adapter.stream(requestOf({ sessionId: 'session-ws' })))
+    await adapter.dispose()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(gateway.openWebSockets()).toBe(0)
   })
 
   it('never uses WebSocket with transport=http', async () => {
@@ -77,7 +109,7 @@ describe('websocketModels through the adapter', () => {
       resolveApiKey: async () => 'fixture-key',
     })
     try {
-      await drain(adapter.stream(requestOf()))
+      await drain(adapter.stream(requestOf({ sessionId: 'session-ws' })))
       expect(gateway.websocketFrames).toHaveLength(0)
       expect(gateway.paths.at(-1)).toBe('/chat/completions')
     } finally { await adapter.dispose() }
